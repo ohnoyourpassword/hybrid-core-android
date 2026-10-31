@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+build/
+*.sqlite3
+runtime/
+logs/
+
+# Locally generated native Android artifacts
+.build/
+artifacts/libbox/*.aar
+artifacts/libbox/SHA256SUMS
+artifacts/libbox/build-info.txt
+android/app/libs/*.aar

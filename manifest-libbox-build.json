@@ -1,0 +1,24 @@
+{
+  "project": "Hybrid Core Android libbox build input set",
+  "source_archive": "vendor/sing-box-testing.zip",
+  "source_archive_sha256": "ddc143c44c9fc7298ad0ba0ad3a2ce9a940940ac0e2e38a4a71d2907d119fc83",
+  "source_module": "github.com/sagernet/sing-box",
+  "go_directive": "1.25.5",
+  "cronet_go_pin": "b3c2ed82ac97b79cd051f7ec59ccbd2e014bb6de",
+  "cronet_go_module_version": "v0.0.0-20261023060337-b3c2ed82ac97",
+  "gomobile_cli": "github.com/sagernet/gomobile/cmd/gomobile@v0.1.13",
+  "gobind_cli": "github.com/sagernet/gomobile/cmd/gobind@v0.1.13",
+  "java": "OpenJDK 17",
+  "android_sdk_platform": "35",
+  "android_ndk": "28.0.13004108",
+  "aar_outputs": {
+    "libbox.aar": {"android_api": 24, "feature_tags": "sharedTags"},
+    "libbox-legacy.aar": {"android_api": 21, "feature_tags": "sharedTags excluding with_naive_outbound"}
+  },
+  "source_archive_has_git_metadata": false,
+  "notes": [
+    "Go module graph and go.sum pin Cronet-Go modules; the companion cronet-go ZIP is retained as reference, not copied into the sing-box module.",
+    "The build helper source uses hardcoded build tags; exporting TAGS does not override them.",
+    "The Android app minSdk is 26, so only libbox.aar is included in the app build."
+  ]
+}
