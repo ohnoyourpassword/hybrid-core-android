@@ -276,11 +276,17 @@ class AndroidPlatformInterface(
     }
 
     private fun addIpPrefixRoutes(iterator: RoutePrefixIterator, builder: VpnService.Builder) {
-        while (iterator.hasNext()) builder.addRoute(IpPrefix(iterator.next().string()))
+        while (iterator.hasNext()) {
+            val prefix = iterator.next()
+            builder.addRoute(prefix.address(), prefix.prefix())
+        }
     }
 
     private fun addExcludedRoutes(iterator: RoutePrefixIterator, builder: VpnService.Builder) {
-        while (iterator.hasNext()) builder.excludeRoute(IpPrefix(iterator.next().string()))
+        while (iterator.hasNext()) {
+            val prefix = iterator.next()
+            builder.excludeRoute(IpPrefix(prefix.address(), prefix.prefix()))
+        }
     }
 
     private class StringArray(values: List<String>) : StringIterator {
