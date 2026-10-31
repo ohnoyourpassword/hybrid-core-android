@@ -82,6 +82,19 @@ jobs:
           go version
           sdkmanager --list_installed
 
+      - name: Free disk space
+        run: |
+          echo "Disk space before cleanup:"
+          df -h
+
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android/ndk/*/toolchains/llvm/prebuilt/*/sysroot/usr/share
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo apt-get clear
+
+          echo "Disk space after cleanup:"
+          df -h
+
       - name: Build and verify libbox AARs
         run: |
           ./scripts/build-libbox.sh "${{ inputs.abi || 'all' }}"
