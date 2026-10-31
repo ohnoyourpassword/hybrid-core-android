@@ -1,8 +1,11 @@
 package com.hybridcore.app
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -41,7 +44,17 @@ class MainActivity : ComponentActivity() {
     }
     private var importedProfiles by mutableStateOf(emptyList<Profile>())
     private var selectedId by mutableStateOf<String?>(null)
-    private var connected by mutableStateOf(false)
+    private var connectionStatus by mutableStateOf(HybridVpnService.STATUS_DISCONNECTED)
+    private var connectionMessage by mutableStateOf<String?>(null)
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            if (intent?.action != HybridVpnService.ACTION_STATUS_CHANGED) return
+            connectionStatus = intent.getStringExtra(HybridVpnService.EXTRA_STATUS)
+                ?: HybridVpnService.STATUS_DISCONNECTED
+            connectionMessage = intent.getStringExtra(HybridVpnService.EXTRA_MESSAGE)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,7 +65,7 @@ class MainActivity : ComponentActivity() {
                 onSurface = Color.White, secondary = Color(0xFFAAAAAA)
             )) {
                 Surface(Modifier.fillMaxSize(), color = Color(0xFF090909)) {
-                    HomeScreen(importedProfiles, selectedId, connected,
+                    HomeScreen(importedProfiles, selectedId, connectionStatus, connectionMessage,
                         onImport = { importFile.launch("*/*") },
                         onSelect = { selectedId = it },
                         onConnect = { toggleVpn() })
@@ -61,34 +74,77 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(HybridVpnService.ACTION_STATUS_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(statusReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(statusReceiver, filter)
+        }
+    }
+
+    override fun onStop() {
+        runCatching { unregisterReceiver(statusReceiver) }
+        super.onStop()
+    }
+
     private fun toggleVpn() {
-        if (connected) {
+        if (connectionStatus == HybridVpnService.STATUS_CONNECTED ||
+            connectionStatus == HybridVpnService.STATUS_CONNECTING) {
             startService(Intent(this, HybridVpnService::class.java).setAction(HybridVpnService.ACTION_STOP))
-            connected = false
+            connectionStatus = HybridVpnService.STATUS_DISCONNECTED
+            connectionMessage = null
             return
         }
+        val selected = importedProfiles.firstOrNull { it.id == selectedId } ?: return
         val prepare = VpnService.prepare(this)
-        val start = { startForegroundService(Intent(this, HybridVpnService::class.java).setAction(HybridVpnService.ACTION_START)); connected = true }
-        if (prepare == null) start() else { onVpnPermission = start; vpnPermission.launch(prepare) }
+        val start = {
+            val intent = Intent(this, HybridVpnService::class.java)
+                .setAction(HybridVpnService.ACTION_START)
+                .putExtra(HybridVpnService.EXTRA_PROFILE_URI, selected.uri)
+                .putExtra(HybridVpnService.EXTRA_PROFILE_NAME, selected.name)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
+            connectionStatus = HybridVpnService.STATUS_CONNECTING
+            connectionMessage = null
+        }
+        if (prepare == null) start() else {
+            onVpnPermission = start
+            vpnPermission.launch(prepare)
+        }
     }
 }
 
 @Composable
-private fun HomeScreen(profiles: List<Profile>, selectedId: String?, connected: Boolean,
-                       onImport: () -> Unit, onSelect: (String) -> Unit, onConnect: () -> Unit) {
+private fun HomeScreen(profiles: List<Profile>, selectedId: String?, connectionStatus: String,
+                       connectionMessage: String?, onImport: () -> Unit, onSelect: (String) -> Unit,
+                       onConnect: () -> Unit) {
     val selected = profiles.firstOrNull { it.id == selectedId }
     Column(Modifier.fillMaxSize().padding(22.dp)) {
         Text("HYBRID CORE", fontSize = 13.sp, letterSpacing = 3.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(30.dp))
         Text("Connection", color = Color.Gray, fontSize = 13.sp)
         Spacer(Modifier.height(8.dp))
-        Text(if (connected) "Preview running" else "Disconnected", fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
+        val connected = connectionStatus == HybridVpnService.STATUS_CONNECTED
+        val busy = connectionStatus == HybridVpnService.STATUS_CONNECTING
+        val stateText = when (connectionStatus) {
+            HybridVpnService.STATUS_CONNECTED -> "Connected"
+            HybridVpnService.STATUS_CONNECTING -> "Connecting…"
+            HybridVpnService.STATUS_ERROR -> "Connection failed"
+            else -> "Disconnected"
+        }
+        Text(stateText, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
+        connectionMessage?.takeIf { it.isNotBlank() }?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp)
+        }
         Text(selected?.name ?: "No server selected", color = Color.Gray, fontSize = 14.sp)
         Spacer(Modifier.height(24.dp))
-        Button(onClick = onConnect, enabled = selected != null || connected,
+        Button(onClick = onConnect, enabled = selected != null || connected || busy,
             modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
-            Text(if (connected) "STOP PREVIEW" else "START PREVIEW", fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+            Text(if (connected || busy) "DISCONNECT" else "CONNECT", fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
         }
         Spacer(Modifier.height(32.dp))
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -113,6 +169,6 @@ private fun HomeScreen(profiles: List<Profile>, selectedId: String?, connected: 
                 }
             }
         }
-        Text("PREVIEW ONLY · NO VPN TUNNEL YET", color = Color(0xFF777777), fontSize = 9.sp, letterSpacing = 1.sp)
+        Text("SING-BOX ENGINE · ANDROID VPN TUN", color = Color(0xFF777777), fontSize = 9.sp, letterSpacing = 1.sp)
     }
 }
