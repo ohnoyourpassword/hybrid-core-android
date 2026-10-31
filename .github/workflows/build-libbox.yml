@@ -2,6 +2,17 @@ name: Build Android libbox AARs
 
 on:
   workflow_dispatch:
+    inputs:
+      abi:
+        description: Android ABI to build
+        type: choice
+        required: true
+        default: arm64-v8a
+        options:
+          - all
+          - arm64-v8a
+          - x86_64
+
   push:
     paths:
       - 'vendor/sing-box-testing.zip'
@@ -15,49 +26,73 @@ permissions:
 jobs:
   build-libbox:
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
     steps:
       - name: Checkout Hybrid Core
         uses: actions/checkout@v4
 
-      - name: Set up Go
+      - name: Set up Go 1.25.5
         uses: actions/setup-go@v5
         with:
           go-version: '1.25.5'
           cache: false
 
-      - name: Set up JDK 17
+      - name: Set up OpenJDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure preinstalled Android SDK
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            echo "sdkmanager not found in $SDK_ROOT"
+            find /usr/local/lib/android/sdk -name sdkmanager -type f
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --version
 
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses
 
-      - name: Install Android SDK and NDK packages
-        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
+      - name: Install Android SDK Platform and NDK
+        run: |
+          sdkmanager --install \
+            'platforms;android-35' \
+            'build-tools;35.0.0' \
+            'ndk;28.0.13004108'
 
-      - name: Build and verify AARs
-        run: ./scripts/build-libbox.sh all
+      - name: Verify Android toolchain
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -f "$ANDROID_HOME/ndk/28.0.13004108/source.properties"
+          java --version
+          go version
+          sdkmanager --list_installed
 
-      - name: Build Hybrid Core debug APK
-        run: cd android && ./gradlew --no-daemon assembleDebug
+      - name: Build and verify libbox AARs
+        run: |
+          ./scripts/build-libbox.sh "${{ inputs.abi || 'all' }}"
 
-      - name: Upload AAR artifacts
+      - name: Upload AAR artifacts and build manifest
         uses: actions/upload-artifact@v4
         with:
-          name: hybrid-core-libbox-android
-          path: artifacts/libbox/*
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Android debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: hybrid-core-android-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: hybrid-core-libbox-${{ inputs.abi || 'all' }}
+          path: |
+            artifacts/libbox/*.aar
+            artifacts/libbox/SHA256SUMS
+            artifacts/libbox/build-info.txt
           if-no-files-found: error
           retention-days: 14
