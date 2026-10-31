@@ -285,7 +285,7 @@ class AndroidPlatformInterface(
     private fun addExcludedRoutes(iterator: RoutePrefixIterator, builder: VpnService.Builder) {
         while (iterator.hasNext()) {
             val prefix = iterator.next()
-            builder.excludeRoute(IpPrefix(prefix.address(), prefix.prefix()))
+            builder.excludeRoute(IpPrefix(java.net.InetAddress.getByName(prefix.address()), prefix.prefix()))
         }
     }
 
