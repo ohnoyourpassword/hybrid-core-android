@@ -13,134 +13,294 @@ import com.hybridcore.app.MainActivity
 import com.hybridcore.app.data.ProxyUriParser
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.OverrideOptions
 import io.nekohasekai.libbox.SystemProxyStatus
 import java.util.concurrent.Executors
 
-/** Owns exactly one Android VPN TUN and one sing-box CommandServer instance. */
+/**
+ * Owns exactly one Android VPN TUN and one sing-box CommandServer instance.
+ *
+ * All engine mutations run on a single worker thread and pass through
+ * [VpnStateMachine], so duplicate connect/disconnect requests cannot create a
+ * second TUN or free the same resource twice.
+ */
 class HybridVpnService : VpnService(), CommandServerHandler {
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "hybrid-core-vpn-worker").apply { isDaemon = true }
     }
+    private val stateMachine = VpnStateMachine()
+    private val resourceLock = Any()
 
+    @Volatile private var destroyed = false
     @Volatile private var commandServer: CommandServer? = null
     @Volatile private var platform: AndroidPlatformInterface? = null
     @Volatile private var tunDescriptor: ParcelFileDescriptor? = null
     @Volatile private var activeConfig: String? = null
-    @Volatile private var stopping = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> {
-                val profileUri = intent.getStringExtra(EXTRA_PROFILE_URI)
-                val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME) ?: "Selected server"
-                if (profileUri.isNullOrBlank()) {
-                    stopWithError(startId, "No server profile was supplied")
-                    return START_NOT_STICKY
+            ACTION_START -> if (intent != null) handleStart(intent, startId) else stopSelf(startId)
+            ACTION_STOP -> handleStop(startId)
+            ACTION_QUERY_STATUS -> handleQueryStatus(startId)
+            else -> {
+                Log.w(TAG, "Ignoring service intent with action=${intent?.action}")
+                if (stateMachine.current() == VpnState.DISCONNECTED && commandServer == null) {
+                    stopSelf(startId)
                 }
-                startForeground(NOTIFICATION_ID, notification("Starting $profileName…"))
-                publishStatus(STATUS_CONNECTING)
-                worker.execute { startEngine(profileUri, profileName, startId) }
             }
-            ACTION_STOP -> worker.execute { stopEngine(requestNativeStop = true, finalStatus = STATUS_DISCONNECTED) }
         }
         return START_NOT_STICKY
     }
 
-    private fun startEngine(profileUri: String, profileName: String, startId: Int) {
-        if (commandServer != null) return
-        stopping = false
+    private fun handleStart(intent: Intent, startId: Int) {
+        if (!stateMachine.beginConnect()) {
+            // A duplicate START while connecting/connected/disconnecting must
+            // not create a second TUN or a second CommandServer. Keep the
+            // service foreground in case this intent used startForegroundService().
+            runCatching { startForeground(NOTIFICATION_ID, notification("VPN active")) }
+                .onFailure { Log.w(TAG, "Unable to refresh foreground notification: ${VpnLog.describe(it)}") }
+            publishStatus(stateMachine.current())
+            return
+        }
+
+        val profileUri = intent.getStringExtra(EXTRA_PROFILE_URI)
+        val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME)
+            ?.takeIf { it.isNotBlank() }
+            ?: "Selected server"
+
+        if (profileUri.isNullOrBlank()) {
+            runCatching { startForeground(NOTIFICATION_ID, notification("Connection error")) }
+            stateMachine.markError()
+            publishStatus(VpnState.ERROR, "No server profile was supplied")
+            stopSelf(startId)
+            return
+        }
+
+        try {
+            startForeground(
+                NOTIFICATION_ID,
+                notification("Starting ${VpnLog.sanitize(profileName, 80)}…"),
+            )
+        } catch (error: Throwable) {
+            val message = VpnLog.describe(error)
+            Log.e(TAG, "Unable to promote VPN service to foreground: $message")
+            stateMachine.markError()
+            publishStatus(VpnState.ERROR, message)
+            stopSelf(startId)
+            return
+        }
+
+        publishStatus(VpnState.CONNECTING)
+        worker.execute { startEngine(profileUri, profileName) }
+    }
+
+    private fun handleStop(startId: Int) {
+        if (!stateMachine.beginDisconnect()) {
+            val state = stateMachine.current()
+            publishStatus(state)
+            if (state == VpnState.DISCONNECTED || state == VpnState.ERROR) {
+                cleanupResources()
+                stopSelf(startId)
+            }
+            return
+        }
+        publishStatus(VpnState.DISCONNECTING)
+        worker.execute {
+            stopEngine(
+                finalState = VpnState.DISCONNECTED,
+                message = null,
+            )
+        }
+    }
+
+    private fun handleQueryStatus(startId: Int) {
+        val state = stateMachine.current()
+        publishStatus(state)
+        if (commandServer == null && (state == VpnState.DISCONNECTED || state == VpnState.ERROR)) {
+            stopSelf(startId)
+        }
+    }
+
+    private fun startEngine(profileUri: String, profileName: String) {
+        if (destroyed) {
+            cleanupResources()
+            return
+        }
         try {
             val runtime = SingBoxRuntime.initialize(this)
             Log.i(TAG, "Starting sing-box ${runtime.version} (Go ${runtime.goVersion})")
 
             val config = ProxyUriParser.buildSingBoxConfig(profileUri)
             SingBoxRuntime.checkConfig(config)
+
             val platformInterface = AndroidPlatformInterface(this)
             val server = CommandServer(this, platformInterface)
-            platform = platformInterface
-            commandServer = server
-            activeConfig = config
+            if (!registerResources(platformInterface, server, config)) {
+                runCatching { server.close() }
+                runCatching { platformInterface.dispose() }
+                return
+            }
 
             server.start()
             server.startOrReloadService(config, OverrideOptions())
 
-            Log.i(TAG, "sing-box service started for $profileName")
-            updateNotification("Connected · $profileName · sing-box ${runtime.version}")
-            publishStatus(STATUS_CONNECTED)
+            if (destroyed || !stateMachine.markConnected()) {
+                // A STOP request arrived while the engine was starting.
+                cleanupResources()
+                return
+            }
+
+            val safeName = VpnLog.sanitize(profileName, 80)
+            Log.i(TAG, "sing-box service started for $safeName")
+            updateNotification("Connected · $safeName · sing-box ${runtime.version}")
+            publishStatus(VpnState.CONNECTED)
         } catch (error: Throwable) {
-            Log.e(TAG, "Unable to start sing-box", error)
-            stopEngine(requestNativeStop = true, finalStatus = STATUS_ERROR, message = error.message ?: error.javaClass.simpleName)
-            stopSelf(startId)
+            if (destroyed) {
+                cleanupResources()
+                return
+            }
+            if (stateMachine.current() == VpnState.DISCONNECTING) {
+                cleanupResources()
+                return
+            }
+            val message = VpnLog.describe(error)
+            Log.e(TAG, "Unable to start sing-box: $message")
+            cleanupResources()
+            stateMachine.markError()
+            publishStatus(VpnState.ERROR, message)
+            finishService()
         }
     }
 
     private fun stopEngine(
-        requestNativeStop: Boolean,
-        finalStatus: String,
-        message: String? = null,
+        finalState: VpnState,
+        message: String?,
     ) {
-        if (stopping) return
-        stopping = true
-        val server = commandServer
-        commandServer = null
-        activeConfig = null
-        if (server != null) {
-            if (requestNativeStop) runCatching { server.closeService() }
-                .onFailure { Log.w(TAG, "Error while closing sing-box service", it) }
-            runCatching { server.close() }
-                .onFailure { Log.w(TAG, "Error while closing libbox command server", it) }
+        cleanupResources()
+        if (finalState == VpnState.ERROR) {
+            stateMachine.markError()
+        } else {
+            stateMachine.markDisconnected()
         }
-        tunDescriptor?.let { descriptor ->
-            runCatching { descriptor.close() }
-                .onFailure { Log.w(TAG, "Error while closing TUN descriptor", it) }
-        }
-        tunDescriptor = null
-        platform?.dispose()
-        platform = null
-        updateNotification(if (message.isNullOrBlank()) finalStatus else "$finalStatus · $message")
-        publishStatus(finalStatus, message)
-        if (finalStatus == STATUS_DISCONNECTED || finalStatus == STATUS_ERROR) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
-        stopping = false
+        publishStatus(finalState, message)
+        finishService()
     }
 
-    private fun stopWithError(startId: Int, message: String) {
-        Log.e(TAG, message)
-        publishStatus(STATUS_ERROR, message)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(startId)
+    /**
+     * Releases every engine resource exactly once. Fields are detached under a
+     * lock before closing, so a concurrent [onDestroy] or a duplicate stop call
+     * cannot close the same descriptor or CommandServer twice.
+     */
+    private fun cleanupResources() {
+        var server: CommandServer? = null
+        var platformInterface: AndroidPlatformInterface? = null
+        var descriptor: ParcelFileDescriptor? = null
+        synchronized(resourceLock) {
+            server = commandServer
+            commandServer = null
+            platformInterface = platform
+            platform = null
+            descriptor = tunDescriptor
+            tunDescriptor = null
+            activeConfig = null
+        }
+
+        server?.let { current ->
+            runCatching { current.closeService() }
+                .onFailure {
+                    Log.w(TAG, "Error while closing sing-box service: ${VpnLog.describe(it)}")
+                }
+            runCatching { current.close() }
+                .onFailure {
+                    Log.w(TAG, "Error while closing libbox command server: ${VpnLog.describe(it)}")
+                }
+        }
+        descriptor?.let { current ->
+            runCatching { current.close() }
+                .onFailure {
+                    Log.w(TAG, "Error while closing TUN descriptor: ${VpnLog.describe(it)}")
+                }
+        }
+        platformInterface?.let { current ->
+            runCatching { current.dispose() }
+                .onFailure {
+                    Log.w(TAG, "Error while disposing platform interface: ${VpnLog.describe(it)}")
+                }
+        }
+    }
+
+    private fun registerResources(
+        platformInterface: AndroidPlatformInterface,
+        server: CommandServer,
+        config: String,
+    ): Boolean = synchronized(resourceLock) {
+        if (destroyed) {
+            false
+        } else {
+            platform = platformInterface
+            commandServer = server
+            activeConfig = config
+            true
+        }
+    }
+
+    private fun finishService() {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            .onFailure {
+                Log.w(TAG, "Unable to remove foreground notification: ${VpnLog.describe(it)}")
+            }
+        stopSelf()
     }
 
     internal fun setTunDescriptor(descriptor: ParcelFileDescriptor) {
-        tunDescriptor?.let { previous -> runCatching { previous.close() } }
-        tunDescriptor = descriptor
+        var previous: ParcelFileDescriptor? = null
+        synchronized(resourceLock) {
+            if (destroyed) {
+                runCatching { descriptor.close() }
+            } else {
+                previous = tunDescriptor
+                tunDescriptor = descriptor
+            }
+        }
+        previous?.let { runCatching { it.close() } }
     }
 
     override fun onRevoke() {
-        worker.execute { stopEngine(requestNativeStop = true, finalStatus = STATUS_DISCONNECTED, message = "VPN permission revoked") }
+        if (stateMachine.beginDisconnect()) {
+            publishStatus(VpnState.DISCONNECTING, "VPN permission revoked")
+            worker.execute {
+                stopEngine(
+                    finalState = VpnState.DISCONNECTED,
+                    message = "VPN permission revoked",
+                )
+            }
+        } else {
+            worker.execute { cleanupResources() }
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        val server = commandServer
-        commandServer = null
-        if (server != null) {
-            runCatching { server.closeService() }
-            runCatching { server.close() }
+        val connecting = stateMachine.current() == VpnState.CONNECTING
+        destroyed = true
+        if (!connecting) {
+            // If a start is still running, startEngine() observes `destroyed`
+            // and performs cleanup itself. Closing the CommandServer under a
+            // running start would race with libbox.
+            cleanupResources()
         }
-        tunDescriptor?.let { runCatching { it.close() } }
-        tunDescriptor = null
-        platform?.dispose()
-        platform = null
+        // Keep a real ERROR visible; otherwise the engine is gone, so the UI
+        // must not keep showing CONNECTED after the service is destroyed.
+        if (stateMachine.current() != VpnState.ERROR) {
+            stateMachine.markDisconnected()
+            publishStatus(VpnState.DISCONNECTED)
+        }
         worker.shutdown()
         super.onDestroy()
     }
 
     // CommandServerHandler callbacks
+
     override fun connectSSHAgent(): Int = -1
 
     override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus().apply {
@@ -151,15 +311,31 @@ class HybridVpnService : VpnService(), CommandServerHandler {
     override fun serviceReload() {
         val config = activeConfig ?: return
         worker.execute {
-            runCatching { commandServer?.startOrReloadService(config, OverrideOptions()) }
-                .onFailure { Log.e(TAG, "sing-box reload failed", it) }
+            if (destroyed) return@execute
+            val server = commandServer ?: return@execute
+            try {
+                server.startOrReloadService(config, OverrideOptions())
+            } catch (error: Throwable) {
+                if (destroyed) return@execute
+                if (stateMachine.current() == VpnState.DISCONNECTING) return@execute
+                val message = VpnLog.describe(error)
+                Log.e(TAG, "sing-box reload failed: $message")
+                cleanupResources()
+                stateMachine.markError()
+                publishStatus(VpnState.ERROR, message)
+                finishService()
+            }
         }
     }
 
     override fun serviceStop() {
-        if (stopping) return
+        if (!stateMachine.beginDisconnect()) return
+        publishStatus(VpnState.DISCONNECTING, "Stopped by sing-box")
         worker.execute {
-            if (!stopping) stopEngine(requestNativeStop = false, finalStatus = STATUS_DISCONNECTED)
+            stopEngine(
+                finalState = VpnState.DISCONNECTED,
+                message = "Stopped by sing-box",
+            )
         }
     }
 
@@ -170,14 +346,14 @@ class HybridVpnService : VpnService(), CommandServerHandler {
     }
 
     override fun writeDebugMessage(message: String?) {
-        Log.d(TAG, message ?: "libbox debug message")
+        Log.d(TAG, VpnLog.sanitize(message ?: "libbox debug message"))
     }
 
     private fun notification(text: String): Notification {
         val channelId = "hybrid_core_vpn"
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
+            manager?.createNotificationChannel(
                 NotificationChannel(channelId, "VPN status", NotificationManager.IMPORTANCE_LOW),
             )
         }
@@ -187,11 +363,12 @@ class HybridVpnService : VpnService(), CommandServerHandler {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val safeText = VpnLog.sanitize(text, 120)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
                 .setContentTitle("Hybrid Core")
-                .setContentText(text)
+                .setContentText(safeText)
                 .setContentIntent(openApp)
                 .setOngoing(true)
                 .build()
@@ -200,7 +377,7 @@ class HybridVpnService : VpnService(), CommandServerHandler {
             Notification.Builder(this)
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
                 .setContentTitle("Hybrid Core")
-                .setContentText(text)
+                .setContentText(safeText)
                 .setContentIntent(openApp)
                 .setOngoing(true)
                 .build()
@@ -208,22 +385,31 @@ class HybridVpnService : VpnService(), CommandServerHandler {
     }
 
     private fun updateNotification(text: String) {
-        if (commandServer == null && text == STATUS_DISCONNECTED) return
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+        if (destroyed) return
+        runCatching {
+            getSystemService(NotificationManager::class.java)
+                ?.notify(NOTIFICATION_ID, notification(text))
+        }.onFailure {
+            Log.w(TAG, "Unable to update VPN notification: ${VpnLog.describe(it)}")
+        }
     }
 
-    private fun publishStatus(status: String, message: String? = null) {
+    private fun publishStatus(state: VpnState, message: String? = null) {
+        // Never leak profile URIs, UUIDs or configuration snapshots through the
+        // status broadcast (the Activity also renders this text).
+        val safeMessage = message?.let { VpnLog.sanitize(it) }
         sendBroadcast(
             Intent(ACTION_STATUS_CHANGED)
                 .setPackage(packageName)
-                .putExtra(EXTRA_STATUS, status)
-                .putExtra(EXTRA_MESSAGE, message),
+                .putExtra(EXTRA_STATUS, state.wireValue)
+                .putExtra(EXTRA_MESSAGE, safeMessage),
         )
     }
 
     companion object {
         const val ACTION_START = "com.hybridcore.app.vpn.START"
         const val ACTION_STOP = "com.hybridcore.app.vpn.STOP"
+        const val ACTION_QUERY_STATUS = "com.hybridcore.app.vpn.QUERY_STATUS"
         const val ACTION_STATUS_CHANGED = "com.hybridcore.app.vpn.STATUS_CHANGED"
         const val EXTRA_PROFILE_URI = "profile_uri"
         const val EXTRA_PROFILE_NAME = "profile_name"
@@ -232,6 +418,7 @@ class HybridVpnService : VpnService(), CommandServerHandler {
         const val STATUS_DISCONNECTED = "DISCONNECTED"
         const val STATUS_CONNECTING = "CONNECTING"
         const val STATUS_CONNECTED = "CONNECTED"
+        const val STATUS_DISCONNECTING = "DISCONNECTING"
         const val STATUS_ERROR = "ERROR"
         private const val NOTIFICATION_ID = 1001
         private const val TAG = "HybridVpnService"

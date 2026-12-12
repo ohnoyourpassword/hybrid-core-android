@@ -36,7 +36,9 @@ import java.util.concurrent.ConcurrentHashMap
 class AndroidPlatformInterface(
     private val vpnService: HybridVpnService,
 ) : PlatformInterface {
-    private val connectivity = vpnService.getSystemService(ConnectivityManager::class.java)
+    private val connectivity = requireNotNull(
+        vpnService.getSystemService(ConnectivityManager::class.java),
+    ) { "ConnectivityManager is unavailable" }
     private val interfaceCallbacks = ConcurrentHashMap<InterfaceUpdateListener, ConnectivityManager.NetworkCallback>()
 
     fun dispose() {
@@ -161,8 +163,23 @@ class AndroidPlatformInterface(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
 
-        addPrefixes(options.inet4Address, builder)
-        addPrefixes(options.inet6Address, builder)
+        val plan = TunPlanner.plan(
+            inet4Addresses = options.inet4Address.toPrefixes(),
+            inet6Addresses = options.inet6Address.toPrefixes(),
+            inet4RouteAddresses = options.inet4RouteAddress.toPrefixes(),
+            inet6RouteAddresses = options.inet6RouteAddress.toPrefixes(),
+            inet4RouteRanges = options.inet4RouteRange.toPrefixes(),
+            inet6RouteRanges = options.inet6RouteRange.toPrefixes(),
+            inet4ExcludedRoutes = options.inet4RouteExcludeAddress.toPrefixes(),
+            inet6ExcludedRoutes = options.inet6RouteExcludeAddress.toPrefixes(),
+            useRouteRanges = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU,
+        )
+
+        // TUN interface addresses must use addAddress(); addRoute() only fills
+        // the routing table and leaves the interface without an IP address.
+        for (address in plan.addresses) {
+            builder.addAddress(address.address, address.prefix)
+        }
 
         if (options.autoRoute) {
             if (options.dnsMode.value != Libbox.DNSModeDisabled) {
@@ -170,20 +187,16 @@ class AndroidPlatformInterface(
                 while (dns.hasNext()) builder.addDnsServer(dns.next())
             }
 
+            for (route in plan.routes) {
+                builder.addRoute(route.address, route.prefix)
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val ipv4Routes = options.inet4RouteAddress
-                if (ipv4Routes.hasNext()) addIpPrefixRoutes(ipv4Routes, builder)
-                else if (options.inet4Address.hasNext()) builder.addRoute("0.0.0.0", 0)
-
-                val ipv6Routes = options.inet6RouteAddress
-                if (ipv6Routes.hasNext()) addIpPrefixRoutes(ipv6Routes, builder)
-                else if (options.inet6Address.hasNext()) builder.addRoute("::", 0)
-
-                addExcludedRoutes(options.inet4RouteExcludeAddress, builder)
-                addExcludedRoutes(options.inet6RouteExcludeAddress, builder)
-            } else {
-                addPrefixes(options.inet4RouteRange, builder)
-                addPrefixes(options.inet6RouteRange, builder)
+                for (route in plan.excludedRoutes) {
+                    builder.excludeRoute(
+                        IpPrefix(java.net.InetAddress.getByName(route.address), route.prefix),
+                    )
+                }
             }
         }
 
@@ -191,13 +204,17 @@ class AndroidPlatformInterface(
         while (includePackages.hasNext()) {
             val packageName = includePackages.next()
             runCatching { builder.addAllowedApplication(packageName) }
-                .onFailure { error -> Log.w(TAG, "Ignoring unavailable allowed package $packageName", error) }
+                .onFailure { error ->
+                    Log.w(TAG, "Ignoring unavailable allowed package $packageName: ${VpnLog.describe(error)}")
+                }
         }
         val excludePackages = options.excludePackage
         while (excludePackages.hasNext()) {
             val packageName = excludePackages.next()
             runCatching { builder.addDisallowedApplication(packageName) }
-                .onFailure { error -> Log.w(TAG, "Ignoring unavailable excluded package $packageName", error) }
+                .onFailure { error ->
+                    Log.w(TAG, "Ignoring unavailable excluded package $packageName: ${VpnLog.describe(error)}")
+                }
         }
 
         if (options.isHTTPProxyEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -225,7 +242,10 @@ class AndroidPlatformInterface(
     override fun registerMyInterface(name: String?) = Unit
 
     override fun sendNotification(notification: LibboxNotification) {
-        Log.i(TAG, "libbox notification: ${notification.title}: ${notification.body}")
+        Log.i(
+            TAG,
+            "libbox notification: ${VpnLog.sanitize(notification.title)}: ${VpnLog.sanitize(notification.body)}",
+        )
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
@@ -244,7 +264,7 @@ class AndroidPlatformInterface(
             connectivity.activeNetwork?.let { publishDefaultInterface(listener, it) }
         }.onFailure {
             interfaceCallbacks.remove(listener)
-            Log.w(TAG, "Unable to monitor default network", it)
+            Log.w(TAG, "Unable to monitor default network: ${VpnLog.describe(it)}")
         }
     }
 
@@ -268,25 +288,13 @@ class AndroidPlatformInterface(
         listener.updateDefaultInterface(name, index, false, false)
     }
 
-    private fun addPrefixes(iterator: RoutePrefixIterator, builder: VpnService.Builder) {
-        while (iterator.hasNext()) {
-            val prefix = iterator.next()
-            builder.addRoute(prefix.address(), prefix.prefix())
+    private fun RoutePrefixIterator.toPrefixes(): List<TunPrefix> {
+        val result = ArrayList<TunPrefix>()
+        while (hasNext()) {
+            val prefix = next()
+            result += TunPrefix(prefix.address(), prefix.prefix())
         }
-    }
-
-    private fun addIpPrefixRoutes(iterator: RoutePrefixIterator, builder: VpnService.Builder) {
-        while (iterator.hasNext()) {
-            val prefix = iterator.next()
-            builder.addRoute(prefix.address(), prefix.prefix())
-        }
-    }
-
-    private fun addExcludedRoutes(iterator: RoutePrefixIterator, builder: VpnService.Builder) {
-        while (iterator.hasNext()) {
-            val prefix = iterator.next()
-            builder.excludeRoute(IpPrefix(java.net.InetAddress.getByName(prefix.address()), prefix.prefix()))
-        }
+        return result
     }
 
     private class StringArray(values: List<String>) : StringIterator {

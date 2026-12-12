@@ -39,8 +39,14 @@ private val Accent = Color(0xFFEAEAEA)
 class MainActivity : ComponentActivity() {
     private var onVpnPermission by mutableStateOf<(() -> Unit)?>(null)
     private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) onVpnPermission?.invoke()
+        val action = onVpnPermission
         onVpnPermission = null
+        if (result.resultCode == Activity.RESULT_OK) {
+            action?.invoke()
+        } else {
+            connectionStatus = HybridVpnService.STATUS_ERROR
+            connectionMessage = "VPN permission denied"
+        }
     }
     private val importFile = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@registerForActivityResult
@@ -48,6 +54,10 @@ class MainActivity : ComponentActivity() {
             val parsed = ProfileParser.parseText(reader.readText())
             importedProfiles = importedProfiles + parsed
             if (selectedId == null) selectedId = parsed.firstOrNull()?.id
+            if (connectionStatus == HybridVpnService.STATUS_ERROR) {
+                connectionStatus = HybridVpnService.STATUS_DISCONNECTED
+                connectionMessage = null
+            }
         }
     }
     private var importedProfiles by mutableStateOf(emptyList<Profile>())
@@ -83,7 +93,13 @@ class MainActivity : ComponentActivity() {
                             connectionStatus = connectionStatus,
                             connectionMessage = connectionMessage,
                             onImport = { importFile.launch("*/*") },
-                            onSelect = { selectedId = it },
+                            onSelect = {
+                                selectedId = it
+                                if (connectionStatus == HybridVpnService.STATUS_ERROR) {
+                                    connectionStatus = HybridVpnService.STATUS_DISCONNECTED
+                                    connectionMessage = null
+                                }
+                            },
                             onConnect = { toggleVpn() },
                             onOpenSettings = { showSettings = true }
                         )
@@ -102,6 +118,14 @@ class MainActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             registerReceiver(statusReceiver, filter)
         }
+        // Ask the already running service for its real state instead of
+        // assuming the UI state survived the Activity recreation.
+        runCatching {
+            startService(
+                Intent(this, HybridVpnService::class.java)
+                    .setAction(HybridVpnService.ACTION_QUERY_STATUS),
+            )
+        }
     }
 
     override fun onStop() {
@@ -110,29 +134,71 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggleVpn() {
-        if (connectionStatus == HybridVpnService.STATUS_CONNECTED ||
-            connectionStatus == HybridVpnService.STATUS_CONNECTING) {
-            startService(Intent(this, HybridVpnService::class.java).setAction(HybridVpnService.ACTION_STOP))
-            connectionStatus = HybridVpnService.STATUS_DISCONNECTED
-            connectionMessage = null
-            return
-        }
-        val selected = importedProfiles.firstOrNull { it.id == selectedId } ?: return
-        val prepare = VpnService.prepare(this)
-        val start = {
-            val intent = Intent(this, HybridVpnService::class.java)
-                .setAction(HybridVpnService.ACTION_START)
-                .putExtra(HybridVpnService.EXTRA_PROFILE_URI, selected.uri)
-                .putExtra(HybridVpnService.EXTRA_PROFILE_NAME, selected.name)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
-            connectionStatus = HybridVpnService.STATUS_CONNECTING
-            connectionMessage = null
-        }
-        if (prepare == null) start() else {
-            onVpnPermission = start
-            vpnPermission.launch(prepare)
+        when (connectionStatus) {
+            HybridVpnService.STATUS_CONNECTED,
+            HybridVpnService.STATUS_CONNECTING -> requestDisconnect()
+            HybridVpnService.STATUS_DISCONNECTING -> Unit
+            else -> requestConnect()
         }
     }
+
+    private fun requestConnect() {
+        val selected = importedProfiles.firstOrNull { it.id == selectedId }
+        if (selected == null) {
+            connectionMessage = "Select a server before connecting"
+            return
+        }
+
+        val start: () -> Unit = {
+            runCatching {
+                val intent = Intent(this, HybridVpnService::class.java)
+                    .setAction(HybridVpnService.ACTION_START)
+                    .putExtra(HybridVpnService.EXTRA_PROFILE_URI, selected.uri)
+                    .putExtra(HybridVpnService.EXTRA_PROFILE_NAME, selected.name)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(intent)
+                } else {
+                    startService(intent)
+                }
+                connectionStatus = HybridVpnService.STATUS_CONNECTING
+                connectionMessage = null
+            }.onFailure { error ->
+                connectionStatus = HybridVpnService.STATUS_ERROR
+                connectionMessage = error.message ?: "Unable to start VPN service"
+            }
+        }
+
+        val prepare = VpnService.prepare(this)
+        if (prepare == null) {
+            start()
+        } else {
+            onVpnPermission = start
+            runCatching { vpnPermission.launch(prepare) }
+                .onFailure {
+                    onVpnPermission = null
+                    connectionStatus = HybridVpnService.STATUS_ERROR
+                    connectionMessage = it.message ?: "Unable to request VPN permission"
+                }
+        }
+    }
+
+    private fun requestDisconnect() {
+        if (connectionStatus == HybridVpnService.STATUS_DISCONNECTING) return
+        // The service publishes DISCONNECTING/DISCONNECTED itself; this local
+        // transition only prevents a second tap from sending a duplicate STOP.
+        connectionStatus = HybridVpnService.STATUS_DISCONNECTING
+        connectionMessage = null
+        runCatching {
+            startService(
+                Intent(this, HybridVpnService::class.java)
+                    .setAction(HybridVpnService.ACTION_STOP),
+            )
+        }.onFailure { error ->
+            connectionStatus = HybridVpnService.STATUS_ERROR
+            connectionMessage = error.message ?: "Unable to stop VPN service"
+        }
+    }
+
 }
 
 @Composable
@@ -158,24 +224,42 @@ private fun HomeScreen(
         Text("Connection", color = MutedText, fontSize = 13.sp)
         Spacer(Modifier.height(8.dp))
         val connected = connectionStatus == HybridVpnService.STATUS_CONNECTED
-        val busy = connectionStatus == HybridVpnService.STATUS_CONNECTING
+        val connecting = connectionStatus == HybridVpnService.STATUS_CONNECTING
+        val disconnecting = connectionStatus == HybridVpnService.STATUS_DISCONNECTING
         val stateText = when (connectionStatus) {
             HybridVpnService.STATUS_CONNECTED -> "Connected"
             HybridVpnService.STATUS_CONNECTING -> "Connecting…"
+            HybridVpnService.STATUS_DISCONNECTING -> "Disconnecting…"
             HybridVpnService.STATUS_ERROR -> "Connection failed"
             else -> "Disconnected"
         }
         Text(stateText, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
         connectionMessage?.takeIf { it.isNotBlank() }?.let {
             Spacer(Modifier.height(6.dp))
-            Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp)
+            Text(
+                it,
+                color = if (connectionStatus == HybridVpnService.STATUS_ERROR) Color(0xFFFF8A80) else MutedText,
+                fontSize = 12.sp,
+            )
         }
         Text(selected?.name ?: "No server selected", color = MutedText, fontSize = 14.sp)
         Spacer(Modifier.height(24.dp))
-        Button(onClick = onConnect, enabled = selected != null || connected || busy,
-            modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
-            Text(if (connected || busy) "DISCONNECT" else "CONNECT", fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+        Button(
+            onClick = onConnect,
+            enabled = !disconnecting && (selected != null || connected || connecting),
+            modifier = Modifier.fillMaxWidth().height(58.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+        ) {
+            Text(
+                when {
+                    disconnecting -> "DISCONNECTING…"
+                    connected || connecting -> "DISCONNECT"
+                    else -> "CONNECT"
+                },
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+            )
         }
         Spacer(Modifier.height(32.dp))
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
