@@ -4,13 +4,13 @@ import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -27,14 +27,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
+import com.hybridcore.app.data.ImportException
+import com.hybridcore.app.data.Importer
 import com.hybridcore.app.data.Profile
 import com.hybridcore.app.data.ProfileParser
+import com.hybridcore.app.data.ProxyUriParser
 import com.hybridcore.app.vpn.HybridVpnService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val AppBackground = Color(0xFF090909)
 private val CardBackground = Color(0xFF151515)
 private val MutedText = Color(0xFF888888)
-private val Accent = Color(0xFFEAEAEA)
 
 class MainActivity : ComponentActivity() {
     private var onVpnPermission by mutableStateOf<(() -> Unit)?>(null)
@@ -48,23 +54,20 @@ class MainActivity : ComponentActivity() {
             connectionMessage = "VPN permission denied"
         }
     }
-    private val importFile = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    private val filePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@registerForActivityResult
-        contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
-            val parsed = ProfileParser.parseText(reader.readText())
-            importedProfiles = importedProfiles + parsed
-            if (selectedId == null) selectedId = parsed.firstOrNull()?.id
-            if (connectionStatus == HybridVpnService.STATUS_ERROR) {
-                connectionStatus = HybridVpnService.STATUS_DISCONNECTED
-                connectionMessage = null
-            }
-        }
+        importSelectedFile(uri)
     }
     private var importedProfiles by mutableStateOf(emptyList<Profile>())
     private var selectedId by mutableStateOf<String?>(null)
     private var connectionStatus by mutableStateOf(HybridVpnService.STATUS_DISCONNECTED)
     private var connectionMessage by mutableStateOf<String?>(null)
     private var showSettings by mutableStateOf(false)
+    private var showImportDialog by mutableStateOf(false)
+    private var importInput by mutableStateOf("")
+    private var importBusy by mutableStateOf(false)
+    private var importMessage by mutableStateOf<String?>(null)
+    private var importError by mutableStateOf(false)
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: android.content.Context?, intent: Intent?) {
@@ -92,7 +95,7 @@ class MainActivity : ComponentActivity() {
                             selectedId = selectedId,
                             connectionStatus = connectionStatus,
                             connectionMessage = connectionMessage,
-                            onImport = { importFile.launch("*/*") },
+                            onImport = { openImportDialog() },
                             onSelect = {
                                 selectedId = it
                                 if (connectionStatus == HybridVpnService.STATUS_ERROR) {
@@ -104,6 +107,18 @@ class MainActivity : ComponentActivity() {
                             onOpenSettings = { showSettings = true }
                         )
                     }
+                }
+                if (showImportDialog) {
+                    ImportDialog(
+                        value = importInput,
+                        busy = importBusy,
+                        message = importMessage,
+                        isError = importError,
+                        onValueChange = { importInput = it },
+                        onImportLink = { importLink(importInput) },
+                        onChooseFile = { filePicker.launch("*/*") },
+                        onDismiss = { closeImportDialog() },
+                    )
                 }
             }
         }
@@ -132,6 +147,100 @@ class MainActivity : ComponentActivity() {
         runCatching { unregisterReceiver(statusReceiver) }
         super.onStop()
     }
+
+    private fun openImportDialog() {
+        importInput = ""
+        importMessage = null
+        importError = false
+        showImportDialog = true
+    }
+
+    private fun closeImportDialog() {
+        if (importBusy) return
+        showImportDialog = false
+        importMessage = null
+        importError = false
+    }
+
+    private fun importSelectedFile(uri: Uri) {
+        startImport {
+            val text = contentResolver.openInputStream(uri)?.use { stream ->
+                Importer.readText(stream)
+            } ?: throw ImportException("Cannot open the selected file")
+            ProfileParser.parseText(text)
+        }
+    }
+
+    private fun importLink(raw: String) {
+        val value = raw.trim()
+        if (value.isEmpty()) {
+            importError = true
+            importMessage = "Paste a proxy URI or a subscription URL"
+            return
+        }
+        val scheme = value.substringBefore("://", "").lowercase()
+        when {
+            ProxyUriParser.isSupportedScheme(value) -> startImport { ProfileParser.parseText(value) }
+            scheme == "https" -> startImport { ProfileParser.parseText(Importer.fetchSubscription(value)) }
+            scheme == "http" -> {
+                importError = true
+                importMessage = "Use an https:// subscription URL (cleartext HTTP is blocked by Android)."
+            }
+            value.contains("://") -> {
+                importError = true
+                importMessage = "Unsupported link scheme."
+            }
+            // Also accept a Base64 subscription blob pasted directly.
+            else -> startImport { ProfileParser.parseText(value) }
+        }
+    }
+
+    private fun startImport(load: () -> List<Profile>) {
+        if (importBusy) return
+        importBusy = true
+        importMessage = null
+        importError = false
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { load() } }
+            importBusy = false
+            result.onSuccess(::applyProfiles).onFailure { error ->
+                importError = true
+                importMessage = describeImportError(error)
+            }
+        }
+    }
+
+    private fun applyProfiles(parsed: List<Profile>) {
+        if (parsed.isEmpty()) {
+            importError = true
+            importMessage = "No supported profiles found in the input"
+            return
+        }
+        val known = importedProfiles.mapTo(HashSet()) { it.id }
+        val fresh = parsed.filter { it.id !in known }
+        if (fresh.isEmpty()) {
+            importError = false
+            importMessage = "These profiles are already imported"
+            return
+        }
+        importedProfiles = importedProfiles + fresh
+        if (selectedId == null) selectedId = fresh.first().id
+        if (connectionStatus == HybridVpnService.STATUS_ERROR) {
+            connectionStatus = HybridVpnService.STATUS_DISCONNECTED
+            connectionMessage = null
+        }
+        importInput = ""
+        importMessage = null
+        importError = false
+        showImportDialog = false
+    }
+
+    private fun describeImportError(error: Throwable): String =
+        if (error is ImportException) {
+            error.message ?: "Import failed"
+        } else {
+            "Unable to read the selected content"
+        }
 
     private fun toggleVpn() {
         when (connectionStatus) {
@@ -199,6 +308,64 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+}
+
+@Composable
+private fun ImportDialog(
+    value: String,
+    busy: Boolean,
+    message: String?,
+    isError: Boolean,
+    onValueChange: (String) -> Unit,
+    onImportLink: () -> Unit,
+    onChooseFile: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("Import") },
+        text = {
+            Column {
+                Text(
+                    "Paste a proxy URI or an https subscription URL, or choose a text file.",
+                    color = MutedText,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                    singleLine = true,
+                    label = { Text("vless://… or https://…") },
+                )
+                message?.let {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        it,
+                        color = if (isError) Color(0xFFFF8A80) else MutedText,
+                        fontSize = 11.sp,
+                    )
+                }
+                if (busy) {
+                    Spacer(Modifier.height(14.dp))
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onImportLink, enabled = !busy && value.isNotBlank()) {
+                Text("IMPORT LINK")
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onChooseFile, enabled = !busy) { Text("FILE") }
+                TextButton(onClick = onDismiss, enabled = !busy) { Text("CANCEL") }
+            }
+        },
+    )
 }
 
 @Composable
@@ -304,11 +471,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
         }
         Spacer(Modifier.height(30.dp))
         SettingsSectionTitle("CORE ENGINE")
-        EngineCard("sing-box", "Default engine · currently integrated", selected = true, enabled = true)
-        Spacer(Modifier.height(8.dp))
-        EngineCard("Xray-core", "Not integrated into this APK yet", selected = false, enabled = false)
-        Spacer(Modifier.height(8.dp))
-        EngineCard("Hybrid mode", "Requires both engines and connection scheduler", selected = false, enabled = false)
+        EngineCard("sing-box", "Active engine · Android VPN TUN")
 
         Spacer(Modifier.height(28.dp))
         SettingsSectionTitle("VPN & NETWORK")
@@ -321,12 +484,6 @@ private fun SettingsScreen(onBack: () -> Unit) {
         SettingsSectionTitle("APPLICATION")
         SettingsInfoRow("Appearance", "Dark · monochrome")
         SettingsInfoRow("Version", "0.1.0-android · debug build")
-
-        Spacer(Modifier.height(22.dp))
-        Text(
-            "Some options are shown for configuration visibility only. Xray-core, Hybrid mode, and advanced VPN controls are not active in this build; selecting them is intentionally disabled until their runtime integration is implemented.",
-            color = MutedText, fontSize = 11.sp, lineHeight = 16.sp
-        )
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -338,23 +495,19 @@ private fun SettingsSectionTitle(title: String) {
 }
 
 @Composable
-private fun EngineCard(title: String, subtitle: String, selected: Boolean, enabled: Boolean) {
+private fun EngineCard(title: String, subtitle: String) {
     Row(
         Modifier.fillMaxWidth()
-            .background(if (selected) Color(0xFF202020) else CardBackground, RoundedCornerShape(12.dp))
-            .then(if (selected) Modifier else Modifier)
+            .background(Color(0xFF202020), RoundedCornerShape(12.dp))
             .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, color = if (enabled) Color.White else Color(0xFF777777),
-                fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(4.dp))
             Text(subtitle, color = MutedText, fontSize = 11.sp)
         }
-        Text(if (selected) "ACTIVE" else "SOON",
-            color = if (selected) Color.White else Color(0xFF777777),
-            fontSize = 9.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold)
+        Text("ACTIVE", color = Color.White, fontSize = 9.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold)
     }
 }
 

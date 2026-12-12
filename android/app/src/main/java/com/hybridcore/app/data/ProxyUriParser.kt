@@ -10,6 +10,9 @@ import java.security.MessageDigest
 object ProxyUriParser {
     private val supported = setOf("vless", "vmess", "trojan", "ss", "shadowsocks", "hysteria2", "hy2", "tuic")
 
+    fun isSupportedScheme(value: String): Boolean =
+        value.substringBefore("://", "").lowercase() in supported
+
     fun parseProfile(rawInput: String): Profile? = runCatching {
         val raw = rawInput.trim()
         require(raw.isNotBlank())
@@ -59,7 +62,7 @@ object ProxyUriParser {
 
     fun decodeSubscription(input: String): String {
         val value = input.trim()
-        if (value.isBlank() || value.contains("://") || value.contains('\n')) return value
+        if (value.isBlank() || value.contains("://")) return value
         val compact = value.replace("\\s".toRegex(), "")
         if (compact.length < 24 || !compact.matches(Regex("[A-Za-z0-9_+/-]+=*"))) return value
         return runCatching { decodeBase64(compact) }.getOrDefault(value)
