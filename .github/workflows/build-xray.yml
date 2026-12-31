@@ -19,10 +19,10 @@ jobs:
   build-xray:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Xray-core
+      - name: Checkout libXray
         uses: actions/checkout@v4
         with:
-          repository: XTLS/Xray-core
+          repository: XTLS/libXray
           ref: main
           fetch-depth: 0
 
@@ -53,8 +53,10 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          cd mobile
+          set -e
+          mkdir -p artifacts
           gomobile init
+
           if [ "${{ inputs.abi }}" = "all" ]; then
             TARGET="android/arm64,android/arm,android/amd64,android/386"
           else
@@ -65,11 +67,12 @@ jobs:
               x86)         TARGET="android/386" ;;
             esac
           fi
+
           gomobile bind -v -androidapi 21 -trimpath -target=$TARGET \
             -ldflags="-s -w" \
-            -o ../artifacts/xray-${{ inputs.abi }}.aar .
-          mkdir -p ../artifacts
-          ls -lh ../artifacts
+            -o artifacts/xray-${{ inputs.abi }}.aar .
+
+          ls -lh artifacts
 
       - name: Upload AAR
         uses: actions/upload-artifact@v4
