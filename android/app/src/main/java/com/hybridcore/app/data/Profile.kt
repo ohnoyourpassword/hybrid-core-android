@@ -6,5 +6,19 @@ data class Profile(
     val protocol: String,
     val server: String,
     val port: Int,
-    val uri: String
+    val uri: String,
+    val subscriptionId: String? = null,
+)
+
+data class Subscription(
+    val id: String,
+    val url: String,
+    val name: String,
+    val updatedAt: Long,
+)
+
+data class AppState(
+    val profiles: List<Profile> = emptyList(),
+    val subscriptions: List<Subscription> = emptyList(),
+    val selectedId: String? = null,
 )

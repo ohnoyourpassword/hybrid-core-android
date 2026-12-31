@@ -117,7 +117,13 @@ class AndroidPlatformInterface(
                     "$host/${address.networkPrefixLength}"
                 })
                 dnsServer = StringArray(link.dnsServers.mapNotNull { it.hostAddress })
-                dnsSearchDomain = StringArray(link.domains.orEmpty().split(' ').filter { it.isNotBlank() })
+                dnsSearchDomain = StringArray(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        link.domains.orEmpty().split(' ').filter { it.isNotBlank() }
+                    } else {
+                        emptyList()
+                    },
+                )
                 gateway = StringArray(link.routes.filter { it.destination.prefixLength == 0 }
                     .mapNotNull { it.gateway?.hostAddress })
             }

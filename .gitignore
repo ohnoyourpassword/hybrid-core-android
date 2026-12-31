@@ -13,3 +13,4 @@ artifacts/libbox/*.aar
 artifacts/libbox/SHA256SUMS
 artifacts/libbox/build-info.txt
 android/app/libs/*.aar
+android/.gradle/

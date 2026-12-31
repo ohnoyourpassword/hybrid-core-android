@@ -13,6 +13,7 @@ import com.hybridcore.app.MainActivity
 import com.hybridcore.app.data.ProxyUriParser
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
+import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.OverrideOptions
 import io.nekohasekai.libbox.SystemProxyStatus
 import java.util.concurrent.Executors
@@ -134,7 +135,7 @@ class HybridVpnService : VpnService(), CommandServerHandler {
             SingBoxRuntime.checkConfig(config)
 
             val platformInterface = AndroidPlatformInterface(this)
-            val server = CommandServer(this, platformInterface)
+            val server = Libbox.newCommandServer(this, platformInterface)
             if (!registerResources(platformInterface, server, config)) {
                 runCatching { server.close() }
                 runCatching { platformInterface.dispose() }
