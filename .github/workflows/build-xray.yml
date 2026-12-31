@@ -54,6 +54,10 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
+
+          go mod edit -replace github.com/wlynxg/anet=github.com/wlynxg/anet@v0.0.5
+          go mod tidy
+
           mkdir -p artifacts
           gomobile init
 
