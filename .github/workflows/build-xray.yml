@@ -26,10 +26,11 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Set up Go 1.24
+      - name: Set up Go 1.24.0
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version: '1.24.0'
+          check-latest: false
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -52,15 +53,16 @@ jobs:
       - name: Build xray.aar
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          GOTOOLCHAIN: local
         run: |
           set -euo pipefail
-
-          go mod edit -replace github.com/wlynxg/anet=github.com/wlynxg/anet@v0.0.5
+          echo "Go version:"
+          go version
+          go mod edit -toolchain=none 2>/dev/null || true
+          go mod edit -replace github.com/wlynxg/anet=github.com/wlynxg/anet@v0.0.3
           go mod tidy
-
           mkdir -p artifacts
           gomobile init
-
           if [ "${{ inputs.abi }}" = "all" ]; then
             TARGET="android/arm64,android/arm,android/amd64,android/386"
           else
@@ -71,11 +73,9 @@ jobs:
               x86)         TARGET="android/386" ;;
             esac
           fi
-
           gomobile bind -v -androidapi 21 -trimpath -target=$TARGET \
             -ldflags="-s -w" \
             -o artifacts/xray-${{ inputs.abi }}.aar .
-
           ls -lh artifacts
 
       - name: Upload AAR
