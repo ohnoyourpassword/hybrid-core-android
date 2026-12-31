@@ -26,10 +26,10 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Set up Go
+      - name: Set up Go 1.24
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.24'
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -53,7 +53,7 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p artifacts
           gomobile init
 
@@ -75,6 +75,7 @@ jobs:
           ls -lh artifacts
 
       - name: Upload AAR
+        if: always() && hashFiles('artifacts/*.aar') != ''
         uses: actions/upload-artifact@v4
         with:
           name: xray-${{ inputs.abi }}
